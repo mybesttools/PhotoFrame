@@ -139,10 +139,24 @@ on the SD card (skipping the `raw/` step entirely).
 
 ## Wiring (Feather Friend → FeatherS2)
 
-Solder the boards together using the Feather pin header layout.  Additional
-hand-wired connections:
+```mermaid
+%%{init: {"flowchart": {"curve": "linear"}}}%%
+flowchart LR
+    BATT["LiPo Battery\n3.7 V JST"] -- JST --> FS2["FeatherS2\nESP32-S2"]
 
-| From | To | Colour in article |
+    FS2 -- "Feather header\nSPI + CS + power" --> FF["Feather Friend\n+ SD slot"]
+    FS2 -- "3V3O pin 21 → 3V" --> FF
+    FF  -- "BUSY → pin 1  (green)" --> FS2
+    FS2 -- "pin 38 → RST  (red)" --> FF
+
+    FF  -- "ribbon cable" --> EPD["Waveshare 5.65&quot;\n7-color ACeP"]
+    SD["microSD FAT32"] -- "insert" --> FF
+```
+
+The two boards are physically stacked and share power/SPI/CS via the standard
+Feather header.  Only three extra wires are needed:
+
+| From | To | Wire colour |
 |---|---|---|
 | FeatherS2 **3V3O** (pin 21 output) | Feather Friend **3V** input | — |
 | Feather Friend **BUSY** | FeatherS2 **pin 1** | green |
