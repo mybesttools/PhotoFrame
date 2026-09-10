@@ -142,14 +142,14 @@ on the SD card (skipping the `raw/` step entirely).
 ```mermaid
 %%{init: {"flowchart": {"curve": "linear"}}}%%
 flowchart LR
-    BATT["LiPo Battery\n3.7 V JST"] -- JST --> FS2["FeatherS2\nESP32-S2"]
+    BATT["LiPo Battery<br/>3.7 V JST"] -- JST --> FS2["FeatherS2<br/>ESP32-S2"]
 
-    FS2 -- "Feather header\nSPI + CS + power" --> FF["Feather Friend\n+ SD slot"]
-    FS2 -- "3V3O pin 21 → 3V" --> FF
-    FF  -- "BUSY → pin 1  (green)" --> FS2
-    FS2 -- "pin 38 → RST  (red)" --> FF
+    FS2 -- "Feather header<br/>SPI + CS + power" --> FF["Feather Friend<br/>+ SD slot"]
+    FS2 -- "3V3O pin 21 to 3V" --> FF
+    FF  -- "BUSY to pin 1 (green)" --> FS2
+    FS2 -- "pin 38 to RST (red)" --> FF
 
-    FF  -- "ribbon cable" --> EPD["Waveshare 5.65&quot;\n7-color ACeP"]
+    FF  -- "ribbon cable" --> EPD["Waveshare 5.65in<br/>7-color ACeP"]
     SD["microSD FAT32"] -- "insert" --> FF
 ```
 
