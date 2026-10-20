@@ -20,7 +20,7 @@ Key improvements over the original:
 | Resize / crop | ImageMagick on host | Nearest-neighbor + center-crop on device |
 | Color enhancement | Host-side only | **Auto-levels + saturation boost** on device |
 | Battery awareness | None | Skips update when ambient light is below threshold (dark room / night) |
-| Random seed | Reseeded each boot (less variety) | Persists in RTC memory across deep sleeps |
+| Random selection | Reseeded each boot (less variety) | Hardware RNG, never the same picture twice in a row |
 
 ---
 
@@ -31,9 +31,10 @@ Key improvements over the original:
 1. **Darkness check** – reads the ambient light sensor; if the room is dark the
    device skips the picture update and goes straight back to deep sleep.
 2. **SD init** – mounts the FAT32 card.
-3. **Image selection** – scans `/dithered/` for ready-to-display 4-bpp BMPs,
-   picks one at random using an RTC-persisted seed (so the sequence differs
-   every wake-up without needing WiFi/Bluetooth entropy).
+3. **Image selection** – scans `/dithered/` for ready-to-display 4-bpp BMPs
+   and picks one at random (hardware RNG; the previous pick is kept in RTC
+   memory so the same picture is never shown twice in a row).  If
+   `/dithered/` is empty, a first batch is converted from `/raw/` first.
 4. **Render** – loads the selected BMP into PSRAM and pushes it to the
    Waveshare 7-color ACeP display via GxEPD2.
 5. **On-device conversion** (`src/converter.cpp`) – after the display has
@@ -112,8 +113,17 @@ The firmware will convert images on the first few wake-ups (up to 5 per boot).
 
 ### 3 – Optional: pre-convert on a PC
 
-If you prefer to convert images on your computer rather than on-device,
-the original toolchain still works.  Install dependencies:
+On-device conversion handles 5 photos per wake-up.  To fill the card in one
+go, convert on your computer with the same pipeline (also honours EXIF
+rotation):
+
+```bash
+pip3 install numpy pillow
+python3 tools/dither_to_sd.py /Volumes/PHOTOFRAME/raw /Volumes/PHOTOFRAME/dithered
+dot_clean -m /Volumes/PHOTOFRAME   # macOS: remove ._ metadata files
+```
+
+The original ImageMagick toolchain also still works.  Install dependencies:
 
 ```bash
 # macOS
@@ -145,25 +155,40 @@ flowchart LR
     BATT["LiPo Battery<br/>3.7 V JST"] -- JST --> FS2["FeatherS2<br/>ESP32-S2"]
 
     FS2 -- "Feather header<br/>SPI + CS + power" --> FF["Feather Friend<br/>+ SD slot"]
-    FS2 -- "3V3O pin 21 to 3V" --> FF
-    FF  -- "BUSY to pin 1 (green)" --> FS2
-    FS2 -- "pin 38 to RST (red)" --> FF
+    FF  -- "Busy pad to IO11 (green)" --> FS2
+    FS2 -- "IO38 to display RST (red)" --> FF
 
     FF  -- "ribbon cable" --> EPD["Waveshare 5.65in<br/>7-color ACeP"]
     SD["microSD FAT32"] -- "insert" --> FF
 ```
 
-The two boards are physically stacked and share power/SPI/CS via the standard
-Feather header.  Only three extra wires are needed:
+The two boards are stacked and soldered on the standard Feather header.  The
+Feather Friend's default jumpers put its signals on the standard Feather
+positions, which on the FeatherS2 are:
+
+| Feather Friend | Feather position | FeatherS2 pin (silkscreen) | Firmware constant |
+|---|---|---|---|
+| SCK / MOSI / MISO | SCK / MO / MI | SCK 36 / SDO 35 / SDI 37 | `SPI_SCK` / `SPI_MOSI` / `SPI_MISO` |
+| SDCS (SD card) | D5 | **33** | `SD_CS` |
+| SRCS (SRAM, unused) | D6 | 38 | – |
+| ECS (display CS) | D9 | **1** | `EPD_CS` |
+| DC | D10 | **3** | `EPD_DC` |
+
+Two extra wires are needed, because BUSY and the display reset are not on
+the header:
 
 | From | To | Wire colour |
 |---|---|---|
-| FeatherS2 **3V3O** (pin 21 output) | Feather Friend **3V** input | — |
-| Feather Friend **BUSY** | FeatherS2 **pin 1** | green |
-| Feather Friend pin next to BUSY | FeatherS2 **RST** (pin 38) | red |
+| Feather Friend **Busy** pad | FeatherS2 **11** | green |
+| Feather Friend display reset (after cutting the **Reset** jumper) | FeatherS2 **38** | red |
 
-> **Important:** Separate the RST pads on the back of the Feather Friend with
-> a cutter knife *before* wiring, otherwise the boards may interfere.
+> **Important:** Cut the **Reset** jumper on the back of the Feather Friend
+> before wiring, otherwise the display reset stays tied to the board reset.
+> Never wire BUSY to the **USB** pin – that is the 5 V USB supply, not a GPIO.
+
+Without BUSY the firmware cannot tell when the panel has finished; a full
+refresh of this panel takes about 30 s, and cutting power earlier leaves a
+washed-out yellow screen.
 
 Place an insulating strip (Kapton tape, Scotch tape) between the boards
 before stacking so they do not short-circuit.
@@ -187,8 +212,11 @@ before stacking so they do not short-circuit.
 ### Build & upload
 
 ```bash
-pio run --target upload
+pio run --target upload            # production: new random picture every hour
+pio run -e debug --target upload   # debug: serial banner + splash, picture every 10 s
 ```
+
+The debug build also skips the darkness check.
 
 Or use the PlatformIO sidebar in VS Code → *Upload*.
 
@@ -201,8 +229,8 @@ Or use the PlatformIO sidebar in VS Code → *Upload*.
 | Ambient light ≥ threshold | Load a random image from SD, refresh display, sleep 1 hour |
 | Ambient light < threshold (dark) | Skip update, sleep 1 hour |
 
-The random seed is stored in RTC memory and survives deep sleep, so a
-different image is picked on each wake-up without needing WiFi/Bluetooth.
+Each wake-up picks a random image with the hardware RNG; the previous pick
+is kept in RTC memory so the same picture is never shown twice in a row.
 
 ---
 
@@ -213,6 +241,8 @@ Edit in `src/main.cpp`:
 ```cpp
 static constexpr uint64_t TIME_TO_SLEEP_US = 3600ULL * 1000000ULL;  // 1 hour
 ```
+
+(The value under `#ifdef PHOTOFRAME_DEBUG` is the debug build's interval.)
 
 ---
 

@@ -34,27 +34,46 @@ static constexpr uint8_t SPI_SCK    = 36;
 static constexpr uint8_t SPI_MISO   = 37;
 static constexpr uint8_t SPI_MOSI   = 35;
 
-// ePaper control pins (wired via Adafruit eInk Feather Friend)
-static constexpr uint8_t EPD_CS     = 34;
-static constexpr uint8_t EPD_DC     = 33;
+// ePaper control pins (wired via Adafruit eInk Feather Friend).
+// The Feather Friend uses the standard Feather positions; on the FeatherS2
+// those are D9 = IO1 (ECS), D10 = IO3 (D/C), D6 = IO38, D5 = IO33 (SDCS).
+static constexpr uint8_t EPD_CS     =  1;
+static constexpr uint8_t EPD_DC     =  3;
 static constexpr uint8_t EPD_RST    = 38;
-static constexpr uint8_t EPD_BUSY   =  1;
+static constexpr uint8_t EPD_BUSY   = 11;  // Feather Friend BUSY pad, wired to IO11 (LOW = busy)
 
 // SD card CS on the Feather Friend
-static constexpr uint8_t SD_CS      =  5;
+static constexpr uint8_t SD_CS      = 33;  // Feather "D5" position
 
 // Ambient light sensor on FeatherS2
 static constexpr uint8_t PIN_LIGHT  =  4;  // ADC pin
 static constexpr int     DARK_THRESHOLD = 150;  // below this → skip update
 
-// ── Sleep interval ────────────────────────────────────────────────────────
-static constexpr uint64_t TIME_TO_SLEEP_US = 10ULL * 1000000ULL;  // 10 s (testing; change to 3600 for production)
+// ── Build mode ────────────────────────────────────────────────────────────
+// Production (default env):  new random picture every hour, darkness check on.
+// Debug (pio run -e debug):  8 s serial banner, splash screen on cold boot,
+//                            darkness check off, new picture every 10 s.
+#ifdef PHOTOFRAME_DEBUG
+static constexpr bool     DEBUG_MODE       = true;
+static constexpr uint64_t TIME_TO_SLEEP_US = 10ULL * 1000000ULL;    // 10 s
+#else
+static constexpr bool     DEBUG_MODE       = false;
+static constexpr uint64_t TIME_TO_SLEEP_US = 3600ULL * 1000000ULL;  // 1 hour
+#endif
 
 // Use page_height=16 (4 800-byte buffer) so the framebuffer stays in DRAM.
 // drawBmp() loops over all rows per page; GxEPD2 silently ignores pixels
 // outside the current page window, so correctness is unaffected.
-GxEPD2_7C<GxEPD2_565c, 16>
-    display(GxEPD2_565c(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
+// GxEPD2 gives up waiting on BUSY after 25 s, but this panel's full refresh
+// takes longer than that – raise the limit so we never act mid-refresh.
+class GxEPD2_565c_SlowBusy : public GxEPD2_565c {
+  public:
+    GxEPD2_565c_SlowBusy(int16_t cs, int16_t dc, int16_t rst, int16_t busy)
+        : GxEPD2_565c(cs, dc, rst, busy) { _busy_timeout = 60000000; }  // µs
+};
+
+GxEPD2_7C<GxEPD2_565c_SlowBusy, 16>
+    display(GxEPD2_565c_SlowBusy(EPD_CS, EPD_DC, EPD_RST, EPD_BUSY));
 
 // ── Color palette ─────────────────────────────────────────────────────────
 // Maps the 4-bit color index in the converted BMP (output of convert_bmp.py)
@@ -72,7 +91,7 @@ static const uint16_t COLOR_MAP[8] = {
 };
 
 // ── RTC memory – survives deep sleep ─────────────────────────────────────
-RTC_DATA_ATTR long randomState = 0;
+RTC_DATA_ATTR int lastPicIndex = -1;  // avoids showing the same picture twice in a row
 
 // ── BMP constants ─────────────────────────────────────────────────────────
 // 4-bit palette BMP3 at 600×448: 118-byte header + 300 bytes/row × 448 rows
@@ -86,6 +105,8 @@ static constexpr size_t BMP_ROW      = BMP_WIDTH / 2;  // 300 bytes (no padding 
 // Forward declarations
 // ─────────────────────────────────────────────────────────────────────────
 static void mysleep();
+static void initDisplay();
+static void drawSplash();
 static int  countBmpFiles(const char* dir);
 static bool getNthBmpPath(const char* dir, int n, char* out, size_t outLen);
 static bool loadImage(const char* path, uint8_t* buf, size_t size);
@@ -100,9 +121,12 @@ void setup() {
     for (int i = 0; i < 6; i++) { digitalWrite(PIN_LED, i % 2); delay(200); }
 
     Serial.begin(115200);
-    // Print boot banner for 8 s without flush() so it can't block.
-    // With ARDUINO_USB_CDC_ON_BOOT=1, data is buffered until the host reads it.
-    {
+    const bool coldBoot = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED;
+
+    // Debug, cold boot only: print boot banner for 8 s so a serial monitor
+    // can attach.  No flush() – with ARDUINO_USB_CDC_ON_BOOT=1 it could block
+    // without a host.
+    if (DEBUG_MODE && coldBoot) {
         unsigned long t0 = millis();
         while (millis() - t0 < 8000) {
             Serial.println("=== Photo Frame booting ===");
@@ -112,31 +136,55 @@ void setup() {
 
     // ── Darkness check: skip picture update when ambient light is too low ──
     int lightVal = analogRead(PIN_LIGHT);
-    Serial.printf("Light sensor: %d (threshold %d) – darkness check DISABLED for testing\n", lightVal, DARK_THRESHOLD);
-    // TODO: re-enable darkness check once basic functionality is confirmed
-    // if (lightVal < DARK_THRESHOLD) {
-    //     Serial.println("Dark – sleeping");
-    //     Serial.flush();
-    //     mysleep();
-    // }
+    Serial.printf("Light sensor: %d (threshold %d)\n", lightVal, DARK_THRESHOLD);
+    if (!DEBUG_MODE && lightVal < DARK_THRESHOLD) {
+        Serial.println("Dark – sleeping");
+        mysleep();
+    }
 
     // ── Enable peripheral power rail and status LED ────────────────────────
     pinMode(PIN_LED,  OUTPUT);
     pinMode(PIN_LDO2, OUTPUT);
     digitalWrite(PIN_LDO2,  HIGH);
     digitalWrite(PIN_LED,   HIGH);
-    delay(100);  // let the rail stabilise
+    delay(250);  // let the rail stabilise (some cards need >100 ms)
+
+    // ── Debug: splash screen on cold boot (not on timer wake-ups) ──────────
+    // Proves the 3V3O rail, SPI SCK/MOSI and the display wiring all work
+    // before the SD card is touched.
+    bool displayReady = false;
+    if (DEBUG_MODE && coldBoot) {
+        initDisplay();
+        displayReady = true;
+        Serial.println("Drawing splash screen");
+        drawSplash();
+        Serial.println("Splash done");
+    }
 
     // ── SD card init ───────────────────────────────────────────────────────
-    if (!SD.begin(SD_CS)) {
+    // Deselect the display so it can't interfere with the shared SPI bus.
+    pinMode(EPD_CS, OUTPUT);
+    digitalWrite(EPD_CS, HIGH);
+    SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, SD_CS);
+
+    if (!SD.begin(SD_CS, SPI)) {
         while (true) {
             Serial.println("ERROR: SD init failed");
             delay(1000);
         }
     }
+    Serial.printf("SD mounted: type %d, %llu MB\n",
+                  (int)SD.cardType(), SD.cardSize() / (1024ULL * 1024ULL));
 
     // ── Count available images by scanning /dithered/ ──────────────────────
     int totalImages = countBmpFiles(DITHERED_DIR);
+    if (totalImages <= 0) {
+        // Fresh card (or /dithered/ emptied): convert a first batch now,
+        // otherwise there is never anything to show and conversion never runs.
+        Serial.println("No BMPs yet – converting from /raw/ first");
+        convertNewImages();
+        totalImages = countBmpFiles(DITHERED_DIR);
+    }
     if (totalImages <= 0) {
         while (true) {
             Serial.println("ERROR: No BMP files found in /dithered/");
@@ -146,11 +194,12 @@ void setup() {
     Serial.printf("Total images on SD: %d\n", totalImages);
 
     // ── Select a random image ──────────────────────────────────────────────
-    // randomState persists across deep sleeps via RTC memory, so the
-    // sequence differs every wake-up without needing WiFi/BT entropy.
-    randomSeed(randomState);
-    long picIndex  = random(0, totalImages);
-    randomState    = random();  // save new seed for next boot
+    // esp_random() is seeded from hardware noise, so the order differs on
+    // every power-up; lastPicIndex (RTC memory) prevents an immediate repeat.
+    int picIndex = (int)(esp_random() % (uint32_t)totalImages);
+    if (totalImages > 1 && picIndex == lastPicIndex)
+        picIndex = (picIndex + 1 + (int)(esp_random() % (uint32_t)(totalImages - 1))) % totalImages;
+    lastPicIndex = picIndex;
 
     char filePath[64];
     if (!getNthBmpPath(DITHERED_DIR, (int)picIndex, filePath, sizeof(filePath))) {
@@ -174,14 +223,11 @@ void setup() {
     }
 
     // ── Init display (resets SPI to correct FeatherS2 pins afterwards) ─────
-    display.init(115200);
-    SPI.end();
-    SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, EPD_CS);
-    delay(1000);
+    if (!displayReady) initDisplay();
 
     // ── Render image ───────────────────────────────────────────────────────
-    display.clearScreen();
-    delay(1000);
+    // No clearScreen() first: a full ACeP refresh already overwrites every
+    // pixel, and clearing would add another 30 s refresh to every wake-up.
     drawBmp(imgBuf + BMP_HEADER);  // skip header, pass raw pixel data
     free(imgBuf);
 
@@ -197,6 +243,62 @@ void loop() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
+// initDisplay()
+// GxEPD2 starts SPI on the default pins, so SPI is restarted afterwards on
+// the FeatherS2 pins.
+// ─────────────────────────────────────────────────────────────────────────
+static void initDisplay() {
+    display.init(115200);
+    SPI.end();
+    SPI.begin(SPI_SCK, SPI_MISO, SPI_MOSI, EPD_CS);
+    delay(1000);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// drawSplash()
+// Seven vertical colour bars with a title box – one bar per ACeP colour, so
+// a missing or wrong colour is easy to spot.
+// ─────────────────────────────────────────────────────────────────────────
+static void drawSplash() {
+    static const uint16_t BARS[] = {
+        GxEPD_BLACK, GxEPD_WHITE, GxEPD_GREEN, GxEPD_BLUE,
+        GxEPD_RED,   GxEPD_YELLOW, GxEPD_ORANGE,
+    };
+    constexpr int nBars = sizeof(BARS) / sizeof(BARS[0]);
+    const int16_t w = display.width(), h = display.height();
+
+    display.setFullWindow();
+    display.firstPage();
+    do {
+        for (int i = 0; i < nBars; i++) {
+            int16_t x0 = i * w / nBars, x1 = (i + 1) * w / nBars;
+            display.fillRect(x0, 0, x1 - x0, h, BARS[i]);
+        }
+        display.fillRect(60, 150, w - 120, 148, GxEPD_WHITE);
+        display.drawRect(60, 150, w - 120, 148, GxEPD_BLACK);
+        display.setTextColor(GxEPD_BLACK);
+        display.setTextSize(4);
+        display.setCursor(110, 180);
+        display.print("Photo Frame");
+        display.setTextSize(2);
+        display.setCursor(110, 240);
+        display.print("Display + power OK");
+        display.setCursor(110, 264);
+        display.print("Checking SD card...");
+    } while (display.nextPage());
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// isVisibleBmp()
+// True for "*.bmp", false for hidden files such as macOS "._photo.bmp".
+// ─────────────────────────────────────────────────────────────────────────
+static bool isVisibleBmp(const char* name, int len) {
+    const char* base = strrchr(name, '/');
+    base = base ? base + 1 : name;
+    return base[0] != '.' && len >= 4 && strcasecmp(name + len - 4, ".bmp") == 0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // countBmpFiles()
 // Opens a directory on the SD card and counts files with a .bmp extension.
 // ─────────────────────────────────────────────────────────────────────────
@@ -209,7 +311,7 @@ static int countBmpFiles(const char* dir) {
         if (!f.isDirectory()) {
             const char* name = f.name();
             int len = strlen(name);
-            if (len >= 4 && strcasecmp(name + len - 4, ".bmp") == 0) count++;
+            if (isVisibleBmp(name, len)) count++;
         }
         f.close();
         f = d.openNextFile();
@@ -221,7 +323,6 @@ static int countBmpFiles(const char* dir) {
 // ─────────────────────────────────────────────────────────────────────────
 // getNthBmpPath()
 // Returns the full path of the Nth (0-based) BMP file in dir.
-// The SD library's File::name() returns the full path from root.
 // ─────────────────────────────────────────────────────────────────────────
 static bool getNthBmpPath(const char* dir, int n, char* out, size_t outLen) {
     File d = SD.open(dir);
@@ -232,9 +333,10 @@ static bool getNthBmpPath(const char* dir, int n, char* out, size_t outLen) {
         if (!f.isDirectory()) {
             const char* name = f.name();
             int len = strlen(name);
-            if (len >= 4 && strcasecmp(name + len - 4, ".bmp") == 0) {
+            if (isVisibleBmp(name, len)) {
                 if (idx == n) {
-                    strncpy(out, name, outLen - 1);
+                    // f.path() is the full path; f.name() is only the file name
+                    strncpy(out, f.path(), outLen - 1);
                     out[outLen - 1] = '\0';
                     f.close();
                     d.close();
@@ -302,10 +404,10 @@ static void drawBmp(const uint8_t* px) {
 // ─────────────────────────────────────────────────────────────────────────
 // mysleep()
 // Powers down peripherals and enters deep sleep for TIME_TO_SLEEP_US.
-// RTC memory (randomState) is preserved across sleep.
+// RTC memory (lastPicIndex) is preserved across sleep.
 // ─────────────────────────────────────────────────────────────────────────
 static void mysleep() {
-    display.powerOff();
+    display.powerOff();  // waits on BUSY until the panel has fully powered down
     digitalWrite(PIN_LDO2,  LOW);  // cut power to display + SD
     digitalWrite(PIN_LED,   LOW);
 

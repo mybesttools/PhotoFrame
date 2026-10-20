@@ -492,10 +492,12 @@ void convertNewImages() {
                             || (len >= 5 && strcasecmp(name + len - 5, ".jpeg") == 0)
                             || (len >= 4 && strcasecmp(name + len - 4, ".png")  == 0);
 
-            if (isSupported) {
-                // Extract basename after the last '/'
-                const char* base = strrchr(name, '/');
-                base = base ? base + 1 : name;
+            // Extract basename after the last '/'
+            const char* base = strrchr(name, '/');
+            base = base ? base + 1 : name;
+
+            // Skip hidden files, e.g. macOS "._photo.jpg" metadata stubs
+            if (isSupported && base[0] != '.') {
 
                 // Build stem (filename without extension)
                 char stem[64];
